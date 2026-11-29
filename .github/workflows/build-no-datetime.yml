@@ -2201,6 +2201,7 @@ jobs:
           import android.os.Environment
           import android.provider.MediaStore
           import android.text.InputType
+          import android.util.Base64
           import android.widget.Button
           import android.widget.CheckBox
           import android.widget.EditText
