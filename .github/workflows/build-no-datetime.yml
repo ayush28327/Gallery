@@ -2185,6 +2185,12 @@ jobs:
           import android.media.MediaScannerConnection
           import android.net.Uri
           import android.os.Environment
+          import android.provider.MediaStore
+          import android.text.InputType
+          import android.widget.Button
+          import android.widget.CheckBox
+          import android.widget.EditText
+          import android.widget.LinearLayout
           import android.widget.ScrollView
           import android.widget.TextView
           import android.widget.Toast
@@ -2562,6 +2568,281 @@ jobs:
                           }
                   }
               }
+
+              fun showBatchRenameDialog(activity: Activity, paths: List<String>, onComplete: () -> Unit = {}) {
+                  val validFiles = paths.map { File(it) }.filter { it.exists() && it.isFile }
+                  if (validFiles.isEmpty()) {
+                      Toast.makeText(activity, "No valid files selected", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  val container = LinearLayout(activity).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 24, 48, 12)
+                  }
+                  val prefixInput = EditText(activity).apply {
+                      hint = "Base name (e.g. Photo, Notes, Trip)"
+                      setText("Photo")
+                  }
+                  val startNumInput = EditText(activity).apply {
+                      inputType = InputType.TYPE_CLASS_NUMBER
+                      hint = "Start number (default 1)"
+                      setText("1")
+                  }
+                  val hintTv = TextView(activity).apply {
+                      text = "Example: Photo_01.jpg, Photo_02.jpg (keeps original file extension)"
+                      textSize = 12f
+                      setPadding(0, 12, 0, 0)
+                  }
+                  container.addView(prefixInput)
+                  container.addView(startNumInput)
+                  container.addView(hintTv)
+
+                  AlertDialog.Builder(activity)
+                      .setTitle("Batch Rename (${validFiles.size} ${if (validFiles.size == 1) "file" else "files"})")
+                      .setView(container)
+                      .setPositiveButton("Rename") { _, _ ->
+                          val rawPrefix = prefixInput.text?.toString()?.trim().orEmpty()
+                          val cleanPrefix = rawPrefix.filter { it.isLetterOrDigit() || it == '_' || it == '-' || it == ' ' }.trim().ifEmpty { "Photo" }
+                          val startNum = startNumInput.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 1
+                          runBatchRename(activity, validFiles, cleanPrefix, startNum, onComplete)
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+
+              private fun runBatchRename(
+                  activity: Activity,
+                  files: List<File>,
+                  prefix: String,
+                  startNum: Int,
+                  onComplete: () -> Unit,
+              ) {
+                  Toast.makeText(activity, "Renaming...", Toast.LENGTH_SHORT).show()
+                  thread {
+                      var renamed = 0
+                      var failed = 0
+                      val padWidth = maxOf(2, (startNum + files.size - 1).toString().length)
+                      val pathsToScan = mutableListOf<String>()
+
+                      for ((index, src) in files.withIndex()) {
+                          try {
+                              val parent = src.parentFile ?: run {
+                                  failed++
+                                  continue
+                              }
+                              val ext = src.name.substringAfterLast('.', "")
+                              val numStr = (startNum + index).toString().padStart(padWidth, '0')
+                              var candidateName = if (ext.isNotEmpty()) "${prefix}_${numStr}.$ext" else "${prefix}_$numStr"
+                              var dest = File(parent, candidateName)
+                              var suffix = 2
+                              while (dest.exists() && dest.absolutePath != src.absolutePath) {
+                                  candidateName = if (ext.isNotEmpty()) "${prefix}_${numStr}_$suffix.$ext" else "${prefix}_${numStr}_$suffix"
+                                  dest = File(parent, candidateName)
+                                  suffix++
+                              }
+
+                              if (dest.absolutePath == src.absolutePath) {
+                                  renamed++
+                                  continue
+                              }
+
+                              val oldPath = src.absolutePath
+                              if (src.renameTo(dest)) {
+                                  try {
+                                      activity.contentResolver.delete(
+                                          MediaStore.Files.getContentUri("external"),
+                                          "${MediaStore.MediaColumns.DATA} = ?",
+                                          arrayOf(oldPath),
+                                      )
+                                  } catch (_: Throwable) {
+                                  }
+                                  pathsToScan.add(oldPath)
+                                  pathsToScan.add(dest.absolutePath)
+                                  renamed++
+                              } else {
+                                  failed++
+                              }
+                          } catch (_: Throwable) {
+                              failed++
+                          }
+                      }
+
+                      if (pathsToScan.isNotEmpty()) {
+                          MediaScannerConnection.scanFile(activity, pathsToScan.toTypedArray(), null, null)
+                      }
+
+                      activity.runOnUiThread {
+                          val msg = when {
+                              renamed > 0 && failed == 0 ->
+                                  "Renamed $renamed ${if (renamed == 1) "file" else "files"}"
+                              renamed > 0 ->
+                                  "Renamed $renamed file(s) ($failed failed - check All Files Access)"
+                              else ->
+                                  "Rename failed. Grant All Files Access in Settings."
+                          }
+                          Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
+                          onComplete()
+                      }
+                  }
+              }
+
+              fun showExactResizeDialog(activity: Activity, sourcePath: String) {
+                  val src = File(sourcePath)
+                  if (!isSupportedImage(src)) {
+                      Toast.makeText(activity, "Resize supports photos only", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                  BitmapFactory.decodeFile(src.absolutePath, bounds)
+                  val rot = readExifRotation(src.absolutePath)
+                  val curW = if (rot == 90 || rot == 270) bounds.outHeight else bounds.outWidth
+                  val curH = if (rot == 90 || rot == 270) bounds.outWidth else bounds.outHeight
+                  if (curW <= 0 || curH <= 0) {
+                      Toast.makeText(activity, "Could not read image dimensions", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+
+                  val container = LinearLayout(activity).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 24, 48, 12)
+                  }
+                  val widthInput = EditText(activity).apply {
+                      inputType = InputType.TYPE_CLASS_NUMBER
+                      hint = "Width (px)"
+                      setText(curW.toString())
+                  }
+                  val heightInput = EditText(activity).apply {
+                      inputType = InputType.TYPE_CLASS_NUMBER
+                      hint = "Height (px)"
+                      setText(curH.toString())
+                  }
+                  val keepRatioBox = CheckBox(activity).apply {
+                      text = "Keep aspect ratio (leave Width or Height blank to auto-calculate)"
+                      isChecked = false
+                  }
+
+                  val presetsRow = LinearLayout(activity).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                  }
+                  val presets = listOf("600x600" to (600 to 600), "1080x1080" to (1080 to 1080), "1080x1920" to (1080 to 1920))
+                  for ((label, dims) in presets) {
+                      val btn = Button(activity).apply {
+                          text = label
+                          textSize = 11f
+                          layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                          setOnClickListener {
+                              widthInput.setText(dims.first.toString())
+                              heightInput.setText(dims.second.toString())
+                              keepRatioBox.isChecked = false
+                          }
+                      }
+                      presetsRow.addView(btn)
+                  }
+
+                  container.addView(presetsRow)
+                  container.addView(widthInput)
+                  container.addView(heightInput)
+                  container.addView(keepRatioBox)
+
+                  AlertDialog.Builder(activity)
+                      .setTitle("Exact Resize (${curW} × ${curH})")
+                      .setView(container)
+                      .setPositiveButton("Resize") { _, _ ->
+                          val wVal = widthInput.text?.toString()?.trim()?.toIntOrNull()
+                          val hVal = heightInput.text?.toString()?.trim()?.toIntOrNull()
+                          val (targetW, targetH) = when {
+                              keepRatioBox.isChecked && wVal != null && wVal > 0 && hVal == null ->
+                                  wVal to ((wVal.toDouble() * curH / curW).toInt().coerceAtLeast(1))
+                              keepRatioBox.isChecked && hVal != null && hVal > 0 && wVal == null ->
+                                  ((hVal.toDouble() * curW / curH).toInt().coerceAtLeast(1)) to hVal
+                              keepRatioBox.isChecked && wVal != null && wVal > 0 ->
+                                  wVal to ((wVal.toDouble() * curH / curW).toInt().coerceAtLeast(1))
+                              wVal != null && wVal > 0 && hVal != null && hVal > 0 ->
+                                  wVal to hVal
+                              else -> {
+                                  Toast.makeText(activity, "Enter valid pixel dimensions", Toast.LENGTH_SHORT).show()
+                                  return@setPositiveButton
+                              }
+                          }
+                          if (targetW > 8192 || targetH > 8192) {
+                              Toast.makeText(activity, "Max supported dimension is 8192 px", Toast.LENGTH_SHORT).show()
+                              return@setPositiveButton
+                          }
+                          resizeImageToExactPixels(activity, src, targetW, targetH)
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+
+              private fun resizeImageToExactPixels(activity: Activity, src: File, targetW: Int, targetH: Int) {
+                  Toast.makeText(activity, "Resizing to ${targetW} × ${targetH}...", Toast.LENGTH_SHORT).show()
+                  thread {
+                      try {
+                          val maxDecode = maxOf(targetW, targetH, 2048).coerceAtMost(4096)
+                          val decoded = decodeBoundedBitmap(src.absolutePath, maxDecode)
+                              ?: throw IllegalStateException("Unable to decode image")
+                          val resized = try {
+                              Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
+                          } finally {
+                              if (decoded.width != targetW || decoded.height != targetH) {
+                                  decoded.recycle()
+                              }
+                          }
+
+                          val cacheDir = File(activity.cacheDir, "resized").apply { mkdirs() }
+                          val outFile = File(cacheDir, "resized_${targetW}x${targetH}_${randomTag()}.jpg")
+                          try {
+                              FileOutputStream(outFile).use { fos ->
+                                  resized.compress(Bitmap.CompressFormat.JPEG, 95, fos)
+                              }
+                          } finally {
+                              resized.recycle()
+                          }
+
+                          val sizeStr = formatBytes(outFile.length())
+                          activity.runOnUiThread {
+                              AlertDialog.Builder(activity)
+                                  .setTitle("Resized Ready")
+                                  .setMessage("Resized to ${targetW} × ${targetH} px ($sizeStr, metadata stripped).")
+                                  .setPositiveButton("Share") { _, _ ->
+                                      activity.sharePathIntent(outFile.absolutePath, BuildConfig.APPLICATION_ID)
+                                  }
+                                  .setNeutralButton("Save Copy") { _, _ ->
+                                      saveResizedCopy(activity, outFile)
+                                  }
+                                  .setNegativeButton("Close", null)
+                                  .show()
+                          }
+                      } catch (e: Throwable) {
+                          activity.runOnUiThread {
+                              Toast.makeText(activity, "Resize failed: ${e.message}", Toast.LENGTH_LONG).show()
+                          }
+                      }
+                  }
+              }
+
+              private fun saveResizedCopy(activity: Activity, tempFile: File) {
+                  thread {
+                      try {
+                          val picsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+                          val outDir = File(picsDir, "Resized").apply { mkdirs() }
+                          val dest = File(outDir, tempFile.name)
+                          FileInputStream(tempFile).use { input ->
+                              FileOutputStream(dest).use { output ->
+                                  input.copyTo(output)
+                              }
+                          }
+                          MediaScannerConnection.scanFile(activity, arrayOf(dest.absolutePath), arrayOf("image/jpeg"), null)
+                          activity.runOnUiThread {
+                              Toast.makeText(activity, "Saved to Pictures/Resized/${dest.name}", Toast.LENGTH_SHORT).show()
+                          }
+                      } catch (e: Throwable) {
+                          activity.runOnUiThread {
+                              Toast.makeText(activity, "Save failed: ${e.message}", Toast.LENGTH_LONG).show()
+                          }
+                      }
+                  }
+              }
           }
           """
               write_file(helper, content)
@@ -2574,6 +2855,7 @@ jobs:
                   (991009, "Compress", "getCurrentMedium()?.path?.let { p -> GalleryUtilityTools.showCompressDialog(this, p) }"),
                   (991010, "Copy Text (OCR)", "getCurrentMedium()?.path?.let { p -> GalleryUtilityTools.runOfflineOcr(this, p) }"),
                   (991011, "Scan QR Code", "getCurrentMedium()?.path?.let { p -> GalleryUtilityTools.scanQrFromImage(this, p) }"),
+                  (991014, "Exact Resize", "getCurrentMedium()?.path?.let { p -> GalleryUtilityTools.showExactResizeDialog(this, p) }"),
               ]
               for menu_id, title, action_kt in viewer_actions:
                   inject_menu_hook(vp_path, "binding.mediumViewerToolbar.menu", menu_id, title, action_kt)
@@ -2591,6 +2873,10 @@ jobs:
                   '            menu.add(0, 991012, 0, "Save as PDF")\n'
                   '        }\n'
                   '        menu.findItem(991012)?.isVisible = !isInRecycleBin\n'
+                  '        if (menu.findItem(991013) == null) {\n'
+                  '            menu.add(0, 991013, 0, "Batch Rename")\n'
+                  '        }\n'
+                  '        menu.findItem(991013)?.isVisible = !isInRecycleBin\n'
               )
               code = code.replace(marker_menu, add_pdf, 1)
 
@@ -2598,6 +2884,13 @@ jobs:
               if marker_when not in code:
                   raise RuntimeError(f"Could not locate 991007 branch in {adapter_path}")
               pdf_branch = (
+                  '            991013 -> {\n'
+                  '                val paths = getSelectedItems().map { it.path }\n'
+                  '                GalleryUtilityTools.showBatchRenameDialog(activity, paths) {\n'
+                  '                    finishActMode()\n'
+                  '                    listener?.refreshItems()\n'
+                  '                }\n'
+                  '            }\n'
                   '            991012 -> {\n'
                   '                val paths = getSelectedItems().map { it.path }\n'
                   '                GalleryUtilityTools.exportPhotosToPdf(activity, paths) {\n'
