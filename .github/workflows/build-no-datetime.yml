@@ -3182,10 +3182,77 @@ jobs:
                   }
               }
 
+              private fun discoverFallbackFlashModels(apiKey: String): List<String> {
+                  var conn: HttpURLConnection? = null
+                  return try {
+                      val url = URL("https://generativelanguage.googleapis.com/v1beta/models?key=${Uri.encode(apiKey)}")
+                      conn = (url.openConnection() as HttpURLConnection).apply {
+                          requestMethod = "GET"
+                          connectTimeout = 15000
+                          readTimeout = 20000
+                      }
+                      if (conn.responseCode !in 200..299) return emptyList()
+                      val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                      val arr = JSONObject(text).optJSONArray("models") ?: return emptyList()
+                      val found = mutableListOf<String>()
+                      for (i in 0 until arr.length()) {
+                          val obj = arr.optJSONObject(i) ?: continue
+                          val name = obj.optString("name").removePrefix("models/")
+                          val methods = obj.optJSONArray("supportedGenerationMethods")
+                          var supportsGenerate = false
+                          if (methods != null) {
+                              for (j in 0 until methods.length()) {
+                                  if (methods.optString(j) == "generateContent") {
+                                      supportsGenerate = true
+                                      break
+                                  }
+                              }
+                          }
+                          val lower = name.lowercase(Locale.US)
+                          if (supportsGenerate && "gemini" in lower && "flash" in lower && "tts" !in lower && "audio" !in lower && "image" !in lower) {
+                              found.add(name)
+                          }
+                      }
+                      found.sortedByDescending { it }
+                  } catch (_: Throwable) {
+                      emptyList()
+                  } finally {
+                      try {
+                          conn?.disconnect()
+                      } catch (_: Throwable) {
+                      }
+                  }
+              }
+
+              private fun callGeminiModel(modelName: String, apiKey: String, payloadBytes: ByteArray): Pair<Int, String> {
+                  var conn: HttpURLConnection? = null
+                  return try {
+                      val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/${Uri.encode(modelName)}:generateContent?key=${Uri.encode(apiKey)}"
+                      conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                          requestMethod = "POST"
+                          connectTimeout = 30000
+                          readTimeout = 90000
+                          doOutput = true
+                          setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                      }
+                      conn.outputStream.use { os ->
+                          os.write(payloadBytes)
+                      }
+                      val code = conn.responseCode
+                      val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                      val respText = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                      code to respText
+                  } finally {
+                      try {
+                          conn?.disconnect()
+                      } catch (_: Throwable) {
+                      }
+                  }
+              }
+
               private fun executeGeminiOcr(activity: Activity, src: File, apiKey: String) {
                   Toast.makeText(activity, "Reading handwriting with AI...", Toast.LENGTH_SHORT).show()
                   thread {
-                      var conn: HttpURLConnection? = null
                       try {
                           val bmp = decodeBoundedBitmap(src.absolutePath, 1280)
                               ?: throw IllegalStateException("Unable to decode image")
@@ -3208,35 +3275,63 @@ jobs:
                           val partImg = JSONObject().put("inline_data", inlineData)
                           val parts = JSONArray().put(partText).put(partImg)
                           val content = JSONObject().put("parts", parts)
-                          val bodyJson = JSONObject().put("contents", JSONArray().put(content))
+                          val payloadBytes = JSONObject().put("contents", JSONArray().put(content)).toString().toByteArray(Charsets.UTF_8)
 
-                          val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${Uri.encode(apiKey)}"
-                          conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                              requestMethod = "POST"
-                              connectTimeout = 30000
-                              readTimeout = 90000
-                              doOutput = true
-                              setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                          // 1. Try primary model (with 1 automatic retry on 503/429 high demand)
+                          val tried = LinkedHashSet<String>()
+                          var lastCode = 0
+                          var lastResp = ""
+                          var succeeded = false
+
+                          val primary = "gemini-3.8-flash"
+                          tried.add(primary)
+                          for (attempt in 1..2) {
+                              val (code, resp) = callGeminiModel(primary, apiKey, payloadBytes)
+                              lastCode = code
+                              lastResp = resp
+                              if (code in 200..299) {
+                                  succeeded = true
+                                  break
+                              }
+                              if (code == 503 || code == 429) {
+                                  try {
+                                      Thread.sleep(2500L)
+                                  } catch (_: Throwable) {
+                                  }
+                              } else {
+                                  break
+                              }
                           }
-                          conn.outputStream.use { os ->
-                              os.write(bodyJson.toString().toByteArray(Charsets.UTF_8))
+
+                          // 2. If still busy or unavailable, auto-discover other Flash models on this API key
+                          if (!succeeded && lastCode != 401 && lastCode != 403) {
+                              val fallbacks = discoverFallbackFlashModels(apiKey).filter { it !in tried }
+                              for (fbModel in fallbacks.take(3)) {
+                                  tried.add(fbModel)
+                                  val (code, resp) = callGeminiModel(fbModel, apiKey, payloadBytes)
+                                  lastCode = code
+                                  lastResp = resp
+                                  if (code in 200..299) {
+                                      succeeded = true
+                                      break
+                                  }
+                              }
                           }
 
-                          val code = conn.responseCode
-                          val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                          val respText = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-
-                          if (code !in 200..299) {
+                          if (!succeeded) {
                               val errMsg = try {
-                                  JSONObject(respText).optJSONObject("error")?.optString("message").orEmpty()
+                                  JSONObject(lastResp).optJSONObject("error")?.optString("message").orEmpty()
                               } catch (_: Throwable) {
                                   ""
-                              }.ifEmpty { "HTTP $code" }
+                              }.ifEmpty { "HTTP $lastCode" }
                               activity.runOnUiThread {
                                   AlertDialog.Builder(activity)
                                       .setTitle("AI OCR Error")
                                       .setMessage(errMsg)
-                                      .setPositiveButton("Change API Key") { _, _ ->
+                                      .setPositiveButton("Retry") { _, _ ->
+                                          executeGeminiOcr(activity, src, apiKey)
+                                      }
+                                      .setNeutralButton("Change API Key") { _, _ ->
                                           promptGeminiApiKey(activity) { newKey ->
                                               executeGeminiOcr(activity, src, newKey)
                                           }
@@ -3247,7 +3342,7 @@ jobs:
                               return@thread
                           }
 
-                          val root = JSONObject(respText)
+                          val root = JSONObject(lastResp)
                           val candidates = root.optJSONArray("candidates")
                           val firstCand = candidates?.optJSONObject(0)
                           val respParts = firstCand?.optJSONObject("content")?.optJSONArray("parts")
@@ -3291,11 +3386,6 @@ jobs:
                       } catch (e: Throwable) {
                           activity.runOnUiThread {
                               Toast.makeText(activity, "AI OCR failed: ${e.message}", Toast.LENGTH_LONG).show()
-                          }
-                      } finally {
-                          try {
-                              conn?.disconnect()
-                          } catch (_: Throwable) {
                           }
                       }
                   }
