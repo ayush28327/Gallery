@@ -2151,6 +2151,7 @@ jobs:
                       marker
                       + '    implementation("com.google.mlkit:text-recognition:16.0.1")\n'
                       + '    implementation("com.google.mlkit:barcode-scanning:17.3.0")\n'
+                      + '    implementation("com.tom-roush:pdfbox-android:2.0.27.0")\n'
                   )
                   code = code.replace(marker, deps, 1)
                   write_file(gradle_path, code)
@@ -2159,7 +2160,7 @@ jobs:
               pg_path = pathlib.Path("app/proguard-rules.pro")
               pg = read_file(pg_path)
               if "-dontwarn com.google.mlkit.**" not in pg:
-                  pg = pg.rstrip() + "\n-dontwarn com.google.mlkit.**\n"
+                  pg = pg.rstrip() + "\n-dontwarn com.google.mlkit.**\n-dontwarn com.tom_roush.pdfbox.**\n-dontwarn org.bouncycastle.**\n-keep class com.tom_roush.pdfbox.** { *; }\n"
                   write_file(pg_path, pg)
                   print(f"Patched {pg_path} (added ML Kit dontwarn rule)")
 
@@ -2191,6 +2192,8 @@ jobs:
           import android.widget.CheckBox
           import android.widget.EditText
           import android.widget.LinearLayout
+          import android.widget.RadioButton
+          import android.widget.RadioGroup
           import android.widget.ScrollView
           import android.widget.TextView
           import android.widget.Toast
@@ -2198,6 +2201,14 @@ jobs:
           import com.google.mlkit.vision.common.InputImage
           import com.google.mlkit.vision.text.TextRecognition
           import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+          import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+          import com.tom_roush.pdfbox.pdmodel.PDDocument
+          import com.tom_roush.pdfbox.pdmodel.PDPage
+          import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
+          import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+          import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
+          import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
+          import com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory
           import org.fossify.commons.extensions.sharePathIntent
           import org.fossify.gallery.BuildConfig
           import java.io.ByteArrayOutputStream
@@ -2274,50 +2285,164 @@ jobs:
                       Toast.makeText(activity, "No supported photos selected", Toast.LENGTH_SHORT).show()
                       return
                   }
+
+                  val scroll = ScrollView(activity)
+                  val container = LinearLayout(activity).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 24, 48, 12)
+                  }
+                  scroll.addView(container)
+
+                  val nameInput = EditText(activity).apply {
+                      hint = "PDF file name"
+                      setText("Document_${randomTag()}")
+                  }
+
+                  val layoutLabel = TextView(activity).apply {
+                      text = "Page Layout"
+                      textSize = 14f
+                      setPadding(0, 16, 0, 4)
+                  }
+                  val layoutGroup = RadioGroup(activity)
+                  val rbOriginal = RadioButton(activity).apply { text = "Original Fit"; id = 1001; isChecked = true }
+                  val rbA4 = RadioButton(activity).apply { text = "A4 (Standard Print)"; id = 1002 }
+                  layoutGroup.addView(rbOriginal)
+                  layoutGroup.addView(rbA4)
+
+                  val qualityLabel = TextView(activity).apply {
+                      text = "Quality / File Size"
+                      textSize = 14f
+                      setPadding(0, 16, 0, 4)
+                  }
+                  val qualityGroup = RadioGroup(activity)
+                  val rbHigh = RadioButton(activity).apply { text = "High (Sharp)"; id = 2001 }
+                  val rbMedium = RadioButton(activity).apply { text = "Medium (Balanced)"; id = 2002; isChecked = true }
+                  val rbCompact = RadioButton(activity).apply { text = "Compact (Small file)"; id = 2003 }
+                  qualityGroup.addView(rbHigh)
+                  qualityGroup.addView(rbMedium)
+                  qualityGroup.addView(rbCompact)
+
+                  val passLabel = TextView(activity).apply {
+                      text = "Password Protection (Optional)"
+                      textSize = 14f
+                      setPadding(0, 16, 0, 4)
+                  }
+                  val passInput = EditText(activity).apply {
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                      hint = "Leave blank for unlocked PDF"
+                  }
+
+                  container.addView(nameInput)
+                  container.addView(layoutLabel)
+                  container.addView(layoutGroup)
+                  container.addView(qualityLabel)
+                  container.addView(qualityGroup)
+                  container.addView(passLabel)
+                  container.addView(passInput)
+
+                  val dialog = AlertDialog.Builder(activity)
+                      .setTitle("PDF Export Options (${files.size} ${if (files.size == 1) "photo" else "photos"})")
+                      .setView(scroll)
+                      .setPositiveButton("Create PDF") { _, _ ->
+                          val rawName = nameInput.text?.toString()?.trim().orEmpty()
+                          val cleanName = rawName
+                              .removeSuffix(".pdf")
+                              .filter { it.isLetterOrDigit() || it == '_' || it == '-' || it == ' ' }
+                              .trim()
+                              .ifEmpty { "Document_${randomTag()}" }
+                          val useA4 = layoutGroup.checkedRadioButtonId == 1002
+                          val (maxDim, jpegQuality) = when (qualityGroup.checkedRadioButtonId) {
+                              2001 -> 1800 to 92
+                              2003 -> 1000 to 62
+                              else -> 1400 to 78
+                          }
+                          val password = passInput.text?.toString().orEmpty()
+                          buildPdfWithOptions(activity, files, cleanName, useA4, maxDim, jpegQuality, password, onDone)
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .create()
+                  dialog.show()
+              }
+
+              private fun buildPdfWithOptions(
+                  activity: Activity,
+                  files: List<File>,
+                  baseName: String,
+                  useA4: Boolean,
+                  maxDim: Int,
+                  jpegQuality: Int,
+                  password: String,
+                  onDone: () -> Unit,
+              ) {
                   Toast.makeText(activity, "Creating PDF...", Toast.LENGTH_SHORT).show()
                   thread {
-                      val pdf = PdfDocument()
+                      var doc: PDDocument? = null
                       var pageCount = 0
                       try {
-                          val maxPageSide = 1600
+                          PDFBoxResourceLoader.init(activity.applicationContext)
+                          doc = PDDocument()
                           for (file in files) {
-                              val bmp = decodeBoundedBitmap(file.absolutePath, maxPageSide) ?: continue
-                              try {
-                                  val scale = minOf(
-                                      1.0f,
-                                      maxPageSide.toFloat() / maxOf(bmp.width, bmp.height).toFloat(),
-                                  )
-                                  val pageW = (bmp.width * scale).toInt().coerceAtLeast(1)
-                                  val pageH = (bmp.height * scale).toInt().coerceAtLeast(1)
-                                  val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, pageCount + 1).create()
-                                  val page = pdf.startPage(pageInfo)
-                                  val canvas: Canvas = page.canvas
-                                  canvas.drawColor(Color.WHITE)
-                                  val destRect = Rect(0, 0, pageW, pageH)
-                                  canvas.drawBitmap(bmp, null, destRect, Paint(Paint.FILTER_BITMAP_FLAG))
-                                  pdf.finishPage(page)
-                                  pageCount++
+                              val bmp = decodeBoundedBitmap(file.absolutePath, maxDim) ?: continue
+                              val jpegBytes = try {
+                                  val baos = ByteArrayOutputStream()
+                                  bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, baos)
+                                  baos.toByteArray()
                               } finally {
                                   bmp.recycle()
                               }
+                              val pdImage = JPEGFactory.createFromByteArray(doc, jpegBytes)
+                              val page = if (useA4) {
+                                  PDPage(PDRectangle.A4)
+                              } else {
+                                  PDPage(PDRectangle(pdImage.width.toFloat(), pdImage.height.toFloat()))
+                              }
+                              doc.addPage(page)
+
+                              PDPageContentStream(doc, page).use { cs ->
+                                  if (useA4) {
+                                      val margin = 24f
+                                      val availW = PDRectangle.A4.width - margin * 2f
+                                      val availH = PDRectangle.A4.height - margin * 2f
+                                      val scale = minOf(availW / pdImage.width.toFloat(), availH / pdImage.height.toFloat())
+                                      val drawW = pdImage.width * scale
+                                      val drawH = pdImage.height * scale
+                                      val drawX = (PDRectangle.A4.width - drawW) / 2f
+                                      val drawY = (PDRectangle.A4.height - drawH) / 2f
+                                      cs.drawImage(pdImage, drawX, drawY, drawW, drawH)
+                                  } else {
+                                      cs.drawImage(pdImage, 0f, 0f, pdImage.width.toFloat(), pdImage.height.toFloat())
+                                  }
+                              }
+                              pageCount++
                           }
                           if (pageCount == 0) {
                               throw IllegalStateException("Could not decode selected photos")
                           }
 
+                          if (password.isNotEmpty()) {
+                              val ap = AccessPermission()
+                              val spp = StandardProtectionPolicy(password, password, ap)
+                              spp.encryptionKeyLength = 128
+                              doc.protect(spp)
+                          }
+
                           val docsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
                           val outDir = File(docsDir, "GalleryPDFs").apply { mkdirs() }
-                          val outFile = File(outDir, "Document_${randomTag()}.pdf")
-                          FileOutputStream(outFile).use { fos ->
-                              pdf.writeTo(fos)
+                          var outFile = File(outDir, "$baseName.pdf")
+                          var suffix = 2
+                          while (outFile.exists()) {
+                              outFile = File(outDir, "${baseName}_$suffix.pdf")
+                              suffix++
                           }
+                          doc.save(outFile)
                           MediaScannerConnection.scanFile(activity, arrayOf(outFile.absolutePath), arrayOf("application/pdf"), null)
 
+                          val lockNote = if (password.isNotEmpty()) " (Password protected)" else ""
                           activity.runOnUiThread {
                               onDone()
                               AlertDialog.Builder(activity)
                                   .setTitle("PDF Saved")
-                                  .setMessage("Saved $pageCount ${if (pageCount == 1) "page" else "pages"} (${formatBytes(outFile.length())}) to Documents/GalleryPDFs/${outFile.name}")
+                                  .setMessage("Saved $pageCount ${if (pageCount == 1) "page" else "pages"} (${formatBytes(outFile.length())})$lockNote to Documents/GalleryPDFs/${outFile.name}")
                                   .setPositiveButton("Share PDF") { _, _ ->
                                       activity.sharePathIntent(outFile.absolutePath, BuildConfig.APPLICATION_ID)
                                   }
@@ -2330,7 +2455,7 @@ jobs:
                           }
                       } finally {
                           try {
-                              pdf.close()
+                              doc?.close()
                           } catch (_: Throwable) {
                           }
                       }
