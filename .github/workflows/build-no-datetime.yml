@@ -2140,6 +2140,477 @@ jobs:
               write_file(adapter_path, code)
               print(f"Injected Remove Metadata action into {adapter_path}")
 
+          def patch_gradle_and_proguard_for_tools() -> None:
+              gradle_path = pathlib.Path("app/build.gradle.kts")
+              code = read_file(gradle_path)
+              marker = "    implementation(libs.fossify.commons)\n"
+              if marker not in code:
+                  raise RuntimeError(f"Could not locate fossify.commons dependency in {gradle_path}")
+              if "com.google.mlkit:text-recognition" not in code:
+                  deps = (
+                      marker
+                      + '    implementation("com.google.mlkit:text-recognition:16.0.1")\n'
+                      + '    implementation("com.google.mlkit:barcode-scanning:17.3.0")\n'
+                  )
+                  code = code.replace(marker, deps, 1)
+                  write_file(gradle_path, code)
+                  print(f"Patched {gradle_path} (added offline ML Kit OCR & QR dependencies)")
+
+              pg_path = pathlib.Path("app/proguard-rules.pro")
+              pg = read_file(pg_path)
+              if "-dontwarn com.google.mlkit.**" not in pg:
+                  pg = pg.rstrip() + "\n-dontwarn com.google.mlkit.**\n"
+                  write_file(pg_path, pg)
+                  print(f"Patched {pg_path} (added ML Kit dontwarn rule)")
+
+          def create_gallery_utility_tools() -> None:
+              helper = ROOT / "helpers/GalleryUtilityTools.kt"
+              content = """package org.fossify.gallery.helpers
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Matrix
+          import android.graphics.Paint
+          import android.graphics.Rect
+          import android.graphics.pdf.PdfDocument
+          import android.media.ExifInterface
+          import android.media.MediaScannerConnection
+          import android.net.Uri
+          import android.os.Environment
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import com.google.mlkit.vision.barcode.BarcodeScanning
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+          import org.fossify.commons.extensions.sharePathIntent
+          import org.fossify.gallery.BuildConfig
+          import java.io.ByteArrayOutputStream
+          import java.io.File
+          import java.io.FileInputStream
+          import java.io.FileOutputStream
+          import java.util.Locale
+          import java.util.UUID
+          import kotlin.concurrent.thread
+
+          object GalleryUtilityTools {
+              private val IMAGE_EXTS = setOf("jpg", "jpeg", "png", "webp", "bmp", "heic", "heif")
+
+              private fun isSupportedImage(file: File): Boolean {
+                  if (!file.exists() || !file.isFile) return false
+                  val ext = file.name.substringAfterLast('.', "").lowercase(Locale.US)
+                  return ext in IMAGE_EXTS
+              }
+
+              private fun randomTag(): String = UUID.randomUUID().toString().replace("-", "").take(6)
+
+              private fun readExifRotation(path: String): Int {
+                  return try {
+                      when (ExifInterface(path).getAttributeInt(
+                          ExifInterface.TAG_ORIENTATION,
+                          ExifInterface.ORIENTATION_NORMAL,
+                      )) {
+                          ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                          ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                          ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                          else -> 0
+                      }
+                  } catch (_: Throwable) {
+                      0
+                  }
+              }
+
+              private fun decodeBoundedBitmap(path: String, maxDim: Int): Bitmap? {
+                  val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                  BitmapFactory.decodeFile(path, bounds)
+                  if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+                  var sampleSize = 1
+                  while (bounds.outWidth / sampleSize > maxDim || bounds.outHeight / sampleSize > maxDim) {
+                      sampleSize *= 2
+                  }
+                  val opts = BitmapFactory.Options().apply {
+                      inSampleSize = sampleSize
+                      inPreferredConfig = Bitmap.Config.ARGB_8888
+                  }
+                  val raw = BitmapFactory.decodeFile(path, opts) ?: return null
+                  val rotation = readExifRotation(path)
+                  if (rotation == 0) return raw
+
+                  val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
+                  val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+                  if (rotated !== raw) {
+                      raw.recycle()
+                  }
+                  return rotated
+              }
+
+              private fun formatBytes(bytes: Long): String {
+                  return when {
+                      bytes >= 1024L * 1024L -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
+                      bytes >= 1024L -> "${bytes / 1024L} KB"
+                      else -> "$bytes B"
+                  }
+              }
+
+              fun exportPhotosToPdf(activity: Activity, paths: List<String>, onDone: () -> Unit = {}) {
+                  val files = paths.map { File(it) }.filter { isSupportedImage(it) }
+                  if (files.isEmpty()) {
+                      Toast.makeText(activity, "No supported photos selected", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  Toast.makeText(activity, "Creating PDF...", Toast.LENGTH_SHORT).show()
+                  thread {
+                      val pdf = PdfDocument()
+                      var pageCount = 0
+                      try {
+                          val maxPageSide = 1600
+                          for (file in files) {
+                              val bmp = decodeBoundedBitmap(file.absolutePath, maxPageSide) ?: continue
+                              try {
+                                  val scale = minOf(
+                                      1.0f,
+                                      maxPageSide.toFloat() / maxOf(bmp.width, bmp.height).toFloat(),
+                                  )
+                                  val pageW = (bmp.width * scale).toInt().coerceAtLeast(1)
+                                  val pageH = (bmp.height * scale).toInt().coerceAtLeast(1)
+                                  val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, pageCount + 1).create()
+                                  val page = pdf.startPage(pageInfo)
+                                  val canvas: Canvas = page.canvas
+                                  canvas.drawColor(Color.WHITE)
+                                  val destRect = Rect(0, 0, pageW, pageH)
+                                  canvas.drawBitmap(bmp, null, destRect, Paint(Paint.FILTER_BITMAP_FLAG))
+                                  pdf.finishPage(page)
+                                  pageCount++
+                              } finally {
+                                  bmp.recycle()
+                              }
+                          }
+                          if (pageCount == 0) {
+                              throw IllegalStateException("Could not decode selected photos")
+                          }
+
+                          val docsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+                          val outDir = File(docsDir, "GalleryPDFs").apply { mkdirs() }
+                          val outFile = File(outDir, "Document_${randomTag()}.pdf")
+                          FileOutputStream(outFile).use { fos ->
+                              pdf.writeTo(fos)
+                          }
+                          MediaScannerConnection.scanFile(activity, arrayOf(outFile.absolutePath), arrayOf("application/pdf"), null)
+
+                          activity.runOnUiThread {
+                              onDone()
+                              AlertDialog.Builder(activity)
+                                  .setTitle("PDF Saved")
+                                  .setMessage("Saved $pageCount ${if (pageCount == 1) "page" else "pages"} (${formatBytes(outFile.length())}) to Documents/GalleryPDFs/${outFile.name}")
+                                  .setPositiveButton("Share PDF") { _, _ ->
+                                      activity.sharePathIntent(outFile.absolutePath, BuildConfig.APPLICATION_ID)
+                                  }
+                                  .setNegativeButton("Done", null)
+                                  .show()
+                          }
+                      } catch (e: Throwable) {
+                          activity.runOnUiThread {
+                              Toast.makeText(activity, "PDF export failed: ${e.message}", Toast.LENGTH_LONG).show()
+                          }
+                      } finally {
+                          try {
+                              pdf.close()
+                          } catch (_: Throwable) {
+                          }
+                      }
+                  }
+              }
+
+              fun showCompressDialog(activity: Activity, sourcePath: String) {
+                  val src = File(sourcePath)
+                  if (!isSupportedImage(src)) {
+                      Toast.makeText(activity, "Compression supports photos only", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  val labels = arrayOf("Under 200 KB", "Under 500 KB", "Under 1 MB", "Under 2 MB")
+                  val limits = longArrayOf(200L * 1024L, 500L * 1024L, 1024L * 1024L, 2L * 1024L * 1024L)
+                  AlertDialog.Builder(activity)
+                      .setTitle("Quick Compress (${formatBytes(src.length())})")
+                      .setItems(labels) { _, which ->
+                          compressImageToLimit(activity, src, limits[which])
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+
+              private fun compressImageToLimit(activity: Activity, src: File, targetBytes: Long) {
+                  Toast.makeText(activity, "Compressing...", Toast.LENGTH_SHORT).show()
+                  thread {
+                      try {
+                          var bmp = decodeBoundedBitmap(src.absolutePath, 2560)
+                              ?: throw IllegalStateException("Unable to decode image")
+                          var finalBytes = ByteArray(0)
+                          try {
+                              var quality = 88
+                              val baos = ByteArrayOutputStream()
+                              while (true) {
+                                  baos.reset()
+                                  bmp.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+                                  finalBytes = baos.toByteArray()
+                                  if (finalBytes.size <= targetBytes) break
+                                  if (quality > 34) {
+                                      quality -= 12
+                                  } else if (bmp.width > 640 && bmp.height > 640) {
+                                      val newW = (bmp.width * 0.75f).toInt().coerceAtLeast(320)
+                                      val newH = (bmp.height * 0.75f).toInt().coerceAtLeast(320)
+                                      val scaled = Bitmap.createScaledBitmap(bmp, newW, newH, true)
+                                      if (scaled !== bmp) {
+                                          bmp.recycle()
+                                          bmp = scaled
+                                      }
+                                      quality = 80
+                                  } else {
+                                      break
+                                  }
+                              }
+                          } finally {
+                              bmp.recycle()
+                          }
+
+                          val cacheDir = File(activity.cacheDir, "compressed").apply { mkdirs() }
+                          val outFile = File(cacheDir, "compressed_${randomTag()}.jpg")
+                          FileOutputStream(outFile).use { it.write(finalBytes) }
+
+                          val origStr = formatBytes(src.length())
+                          val newStr = formatBytes(outFile.length())
+                          activity.runOnUiThread {
+                              AlertDialog.Builder(activity)
+                                  .setTitle("Compressed Ready")
+                                  .setMessage("Size reduced from $origStr to $newStr (metadata stripped).")
+                                  .setPositiveButton("Share") { _, _ ->
+                                      activity.sharePathIntent(outFile.absolutePath, BuildConfig.APPLICATION_ID)
+                                  }
+                                  .setNeutralButton("Save Copy") { _, _ ->
+                                      saveCompressedCopy(activity, outFile)
+                                  }
+                                  .setNegativeButton("Close", null)
+                                  .show()
+                          }
+                      } catch (e: Throwable) {
+                          activity.runOnUiThread {
+                              Toast.makeText(activity, "Compress failed: ${e.message}", Toast.LENGTH_LONG).show()
+                          }
+                      }
+                  }
+              }
+
+              private fun saveCompressedCopy(activity: Activity, tempFile: File) {
+                  thread {
+                      try {
+                          val picsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+                          val outDir = File(picsDir, "Compressed").apply { mkdirs() }
+                          val dest = File(outDir, tempFile.name)
+                          FileInputStream(tempFile).use { input ->
+                              FileOutputStream(dest).use { output ->
+                                  input.copyTo(output)
+                              }
+                          }
+                          MediaScannerConnection.scanFile(activity, arrayOf(dest.absolutePath), arrayOf("image/jpeg"), null)
+                          activity.runOnUiThread {
+                              Toast.makeText(activity, "Saved to Pictures/Compressed/${dest.name}", Toast.LENGTH_SHORT).show()
+                          }
+                      } catch (e: Throwable) {
+                          activity.runOnUiThread {
+                              Toast.makeText(activity, "Save failed: ${e.message}", Toast.LENGTH_LONG).show()
+                          }
+                      }
+                  }
+              }
+
+              private fun copyToClipboard(activity: Activity, label: String, text: String) {
+                  val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                  cm?.setPrimaryClip(ClipData.newPlainText(label, text))
+                  Toast.makeText(activity, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+              }
+
+              fun runOfflineOcr(activity: Activity, sourcePath: String) {
+                  val src = File(sourcePath)
+                  if (!isSupportedImage(src)) {
+                      Toast.makeText(activity, "OCR supports photos only", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  Toast.makeText(activity, "Extracting text...", Toast.LENGTH_SHORT).show()
+                  thread {
+                      val bmp = try {
+                          decodeBoundedBitmap(src.absolutePath, 2048)
+                      } catch (_: Throwable) {
+                          null
+                      }
+                      if (bmp == null) {
+                          activity.runOnUiThread {
+                              Toast.makeText(activity, "Could not decode image for OCR", Toast.LENGTH_SHORT).show()
+                          }
+                          return@thread
+                      }
+                      val image = InputImage.fromBitmap(bmp, 0)
+                      val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                      recognizer.process(image)
+                          .addOnSuccessListener { visionText ->
+                              bmp.recycle()
+                              val extracted = visionText.text.trim()
+                              activity.runOnUiThread {
+                                  if (extracted.isEmpty()) {
+                                      Toast.makeText(activity, "No text found in this image", Toast.LENGTH_SHORT).show()
+                                  } else {
+                                      val scroll = ScrollView(activity)
+                                      val tv = TextView(activity).apply {
+                                          text = extracted
+                                          textSize = 15f
+                                          setPadding(48, 32, 48, 32)
+                                          setTextIsSelectable(true)
+                                      }
+                                      scroll.addView(tv)
+                                      AlertDialog.Builder(activity)
+                                          .setTitle("Extracted Text")
+                                          .setView(scroll)
+                                          .setPositiveButton("Copy All") { _, _ ->
+                                              copyToClipboard(activity, "OCR Text", extracted)
+                                          }
+                                          .setNegativeButton("Close", null)
+                                          .show()
+                                  }
+                              }
+                          }
+                          .addOnFailureListener { e ->
+                              bmp.recycle()
+                              activity.runOnUiThread {
+                                  Toast.makeText(activity, "OCR failed: ${e.message}", Toast.LENGTH_LONG).show()
+                              }
+                          }
+                  }
+              }
+
+              fun scanQrFromImage(activity: Activity, sourcePath: String) {
+                  val src = File(sourcePath)
+                  if (!isSupportedImage(src)) {
+                      Toast.makeText(activity, "QR scan supports photos only", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  Toast.makeText(activity, "Scanning QR / barcode...", Toast.LENGTH_SHORT).show()
+                  thread {
+                      val bmp = try {
+                          decodeBoundedBitmap(src.absolutePath, 2048)
+                      } catch (_: Throwable) {
+                          null
+                      }
+                      if (bmp == null) {
+                          activity.runOnUiThread {
+                              Toast.makeText(activity, "Could not decode image for QR scan", Toast.LENGTH_SHORT).show()
+                          }
+                          return@thread
+                      }
+                      val image = InputImage.fromBitmap(bmp, 0)
+                      val scanner = BarcodeScanning.getClient()
+                      scanner.process(image)
+                          .addOnSuccessListener { barcodes ->
+                              bmp.recycle()
+                              val values = barcodes.mapNotNull { it.rawValue?.trim() }.filter { it.isNotEmpty() }.distinct()
+                              activity.runOnUiThread {
+                                  if (values.isEmpty()) {
+                                      Toast.makeText(activity, "No QR code or barcode found", Toast.LENGTH_SHORT).show()
+                                  } else {
+                                      val combined = values.joinToString("\\n\\n")
+                                      val first = values.first()
+                                      val lower = first.lowercase(Locale.US)
+                                      val isOpenable = lower.startsWith("http://") ||
+                                          lower.startsWith("https://") ||
+                                          lower.startsWith("upi://") ||
+                                          lower.startsWith("mailto:") ||
+                                          lower.startsWith("tel:")
+
+                                      val builder = AlertDialog.Builder(activity)
+                                          .setTitle("QR / Barcode Found")
+                                          .setMessage(combined)
+                                          .setPositiveButton("Copy") { _, _ ->
+                                              copyToClipboard(activity, "QR Code", combined)
+                                          }
+                                          .setNegativeButton("Close", null)
+
+                                      if (isOpenable) {
+                                          builder.setNeutralButton("Open") { _, _ ->
+                                              try {
+                                                  activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(first)))
+                                              } catch (_: Throwable) {
+                                                  Toast.makeText(activity, "No app found to open link", Toast.LENGTH_SHORT).show()
+                                              }
+                                          }
+                                      }
+                                      builder.show()
+                                  }
+                              }
+                          }
+                          .addOnFailureListener { e ->
+                              bmp.recycle()
+                              activity.runOnUiThread {
+                                  Toast.makeText(activity, "QR scan failed: ${e.message}", Toast.LENGTH_LONG).show()
+                              }
+                          }
+                  }
+              }
+          }
+          """
+              write_file(helper, content)
+              print(f"Created {helper}")
+
+          def patch_utility_tools_menus() -> None:
+              vp_path = ROOT / "activities/ViewPagerActivity.kt"
+              viewer_actions = [
+                  (991008, "Save as PDF", "getCurrentMedium()?.path?.let { p -> GalleryUtilityTools.exportPhotosToPdf(this, listOf(p)) }"),
+                  (991009, "Compress", "getCurrentMedium()?.path?.let { p -> GalleryUtilityTools.showCompressDialog(this, p) }"),
+                  (991010, "Copy Text (OCR)", "getCurrentMedium()?.path?.let { p -> GalleryUtilityTools.runOfflineOcr(this, p) }"),
+                  (991011, "Scan QR Code", "getCurrentMedium()?.path?.let { p -> GalleryUtilityTools.scanQrFromImage(this, p) }"),
+              ]
+              for menu_id, title, action_kt in viewer_actions:
+                  inject_menu_hook(vp_path, "binding.mediumViewerToolbar.menu", menu_id, title, action_kt)
+              write_file(vp_path, ensure_import(read_file(vp_path), "import org.fossify.gallery.helpers.GalleryUtilityTools"))
+
+              # Multi-select Save as PDF in MediaAdapter.kt
+              adapter_path = ROOT / "adapters/MediaAdapter.kt"
+              code = read_file(adapter_path)
+              marker_menu = '        menu.findItem(991007)?.isVisible = !isInRecycleBin\n'
+              if marker_menu not in code:
+                  raise RuntimeError(f"Could not locate 991007 menu marker in {adapter_path}")
+              add_pdf = (
+                  marker_menu +
+                  '        if (menu.findItem(991012) == null) {\n'
+                  '            menu.add(0, 991012, 0, "Save as PDF")\n'
+                  '        }\n'
+                  '        menu.findItem(991012)?.isVisible = !isInRecycleBin\n'
+              )
+              code = code.replace(marker_menu, add_pdf, 1)
+
+              marker_when = '            991007 -> {\n'
+              if marker_when not in code:
+                  raise RuntimeError(f"Could not locate 991007 branch in {adapter_path}")
+              pdf_branch = (
+                  '            991012 -> {\n'
+                  '                val paths = getSelectedItems().map { it.path }\n'
+                  '                GalleryUtilityTools.exportPhotosToPdf(activity, paths) {\n'
+                  '                    finishActMode()\n'
+                  '                }\n'
+                  '            }\n'
+                  + marker_when
+              )
+              code = code.replace(marker_when, pdf_branch, 1)
+              code = ensure_import(code, "import org.fossify.gallery.helpers.GalleryUtilityTools")
+              write_file(adapter_path, code)
+              print(f"Injected Save as PDF multi-select action into {adapter_path}")
+
           def main() -> None:
               create_properties_helper()
               create_vault_manager()
@@ -2158,6 +2629,9 @@ jobs:
               create_metadata_stripper()
               patch_share_auto_strip()
               patch_metadata_menus()
+              patch_gradle_and_proguard_for_tools()
+              create_gallery_utility_tools()
+              patch_utility_tools_menus()
               print("All No-DateTime + Private Vault patches applied successfully.")
 
           if __name__ == "__main__":
