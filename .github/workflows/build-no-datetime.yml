@@ -130,7 +130,6 @@ jobs:
           import android.provider.OpenableColumns
           import android.text.InputFilter
           import android.text.InputType
-          import android.util.Base64
           import android.view.WindowManager
           import android.widget.EditText
           import android.widget.LinearLayout
@@ -1333,15 +1332,7 @@ jobs:
 
           def register_vault_activity_in_manifest() -> None:
               code = read_file(MANIFEST)
-              if "android.permission.INTERNET" not in code:
-                  code, _ = re.subn(
-                      r"<application",
-                      '    <uses-permission android:name="android.permission.INTERNET" />\n\n    <application',
-                      code,
-                      count=1,
-                  )
               if "org.fossify.gallery.activities.VaultActivity" in code:
-                  write_file(MANIFEST, code)
                   return
               entry = (
                   '\n        <activity\n'
@@ -2203,7 +2194,6 @@ jobs:
           import android.os.Environment
           import android.provider.MediaStore
           import android.text.InputType
-          import android.util.Base64
           import android.widget.Button
           import android.widget.CheckBox
           import android.widget.EditText
@@ -2240,11 +2230,7 @@ jobs:
           import java.io.FileInputStream
           import java.io.FileOutputStream
           import java.util.Locale
-          import java.net.HttpURLConnection
-          import java.net.URL
           import java.util.UUID
-          import org.json.JSONArray
-          import org.json.JSONObject
           import kotlin.concurrent.thread
 
           object GalleryUtilityTools {
@@ -3114,282 +3100,6 @@ jobs:
                   }
               }
 
-              private const val AI_OCR_PREFS = "ai_ocr_prefs"
-              private const val KEY_GEMINI_API_KEY = "gemini_api_key"
-
-              private fun getSavedGeminiKey(context: Context): String {
-                  return context.getSharedPreferences(AI_OCR_PREFS, Context.MODE_PRIVATE)
-                      .getString(KEY_GEMINI_API_KEY, "")
-                      .orEmpty()
-                      .trim()
-              }
-
-              private fun saveGeminiKey(context: Context, key: String) {
-                  context.getSharedPreferences(AI_OCR_PREFS, Context.MODE_PRIVATE)
-                      .edit()
-                      .putString(KEY_GEMINI_API_KEY, key.trim())
-                      .commit()
-              }
-
-              fun promptGeminiApiKey(activity: Activity, onSaved: (String) -> Unit = {}) {
-                  val container = LinearLayout(activity).apply {
-                      orientation = LinearLayout.VERTICAL
-                      setPadding(48, 24, 48, 12)
-                  }
-                  val input = EditText(activity).apply {
-                      hint = "Paste Gemini API key (AIza...)"
-                      setText(getSavedGeminiKey(activity))
-                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                  }
-                  val info = TextView(activity).apply {
-                      text = "Stored privately on your phone only. Get a free key at aistudio.google.com/apikey"
-                      textSize = 12f
-                      setPadding(0, 12, 0, 0)
-                  }
-                  container.addView(input)
-                  container.addView(info)
-
-                  AlertDialog.Builder(activity)
-                      .setTitle("Gemini API Key (AI OCR)")
-                      .setView(container)
-                      .setPositiveButton("Save") { _, _ ->
-                          val key = input.text?.toString()?.trim().orEmpty()
-                          if (key.isEmpty()) {
-                              Toast.makeText(activity, "API key cannot be empty", Toast.LENGTH_SHORT).show()
-                          } else {
-                              saveGeminiKey(activity, key)
-                              Toast.makeText(activity, "Gemini API key saved", Toast.LENGTH_SHORT).show()
-                              onSaved(key)
-                          }
-                      }
-                      .setNegativeButton("Cancel", null)
-                      .show()
-              }
-
-              fun runAiHandwritingOcr(activity: Activity, sourcePath: String) {
-                  val src = File(sourcePath)
-                  if (!isSupportedImage(src)) {
-                      Toast.makeText(activity, "AI OCR supports photos only", Toast.LENGTH_SHORT).show()
-                      return
-                  }
-                  val savedKey = getSavedGeminiKey(activity)
-                  if (savedKey.isEmpty()) {
-                      promptGeminiApiKey(activity) { newKey ->
-                          executeGeminiOcr(activity, src, newKey)
-                      }
-                  } else {
-                      executeGeminiOcr(activity, src, savedKey)
-                  }
-              }
-
-              private fun discoverFallbackFlashModels(apiKey: String): List<String> {
-                  var conn: HttpURLConnection? = null
-                  return try {
-                      val url = URL("https://generativelanguage.googleapis.com/v1beta/models?key=${Uri.encode(apiKey)}")
-                      conn = (url.openConnection() as HttpURLConnection).apply {
-                          requestMethod = "GET"
-                          connectTimeout = 15000
-                          readTimeout = 20000
-                      }
-                      if (conn.responseCode !in 200..299) return emptyList()
-                      val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                      val arr = JSONObject(text).optJSONArray("models") ?: return emptyList()
-                      val found = mutableListOf<String>()
-                      for (i in 0 until arr.length()) {
-                          val obj = arr.optJSONObject(i) ?: continue
-                          val name = obj.optString("name").removePrefix("models/")
-                          val methods = obj.optJSONArray("supportedGenerationMethods")
-                          var supportsGenerate = false
-                          if (methods != null) {
-                              for (j in 0 until methods.length()) {
-                                  if (methods.optString(j) == "generateContent") {
-                                      supportsGenerate = true
-                                      break
-                                  }
-                              }
-                          }
-                          val lower = name.lowercase(Locale.US)
-                          if (supportsGenerate && "gemini" in lower && "flash" in lower && "tts" !in lower && "audio" !in lower && "image" !in lower) {
-                              found.add(name)
-                          }
-                      }
-                      found.sortedByDescending { it }
-                  } catch (_: Throwable) {
-                      emptyList()
-                  } finally {
-                      try {
-                          conn?.disconnect()
-                      } catch (_: Throwable) {
-                      }
-                  }
-              }
-
-              private fun callGeminiModel(modelName: String, apiKey: String, payloadBytes: ByteArray): Pair<Int, String> {
-                  var conn: HttpURLConnection? = null
-                  return try {
-                      val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/${Uri.encode(modelName)}:generateContent?key=${Uri.encode(apiKey)}"
-                      conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                          requestMethod = "POST"
-                          connectTimeout = 30000
-                          readTimeout = 90000
-                          doOutput = true
-                          setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                      }
-                      conn.outputStream.use { os ->
-                          os.write(payloadBytes)
-                      }
-                      val code = conn.responseCode
-                      val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                      val respText = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-                      code to respText
-                  } finally {
-                      try {
-                          conn?.disconnect()
-                      } catch (_: Throwable) {
-                      }
-                  }
-              }
-
-              private fun executeGeminiOcr(activity: Activity, src: File, apiKey: String) {
-                  Toast.makeText(activity, "Reading handwriting with AI...", Toast.LENGTH_SHORT).show()
-                  thread {
-                      try {
-                          val bmp = decodeBoundedBitmap(src.absolutePath, 1280)
-                              ?: throw IllegalStateException("Unable to decode image")
-                          val jpegBytes = try {
-                              val baos = ByteArrayOutputStream()
-                              bmp.compress(Bitmap.CompressFormat.JPEG, 75, baos)
-                              baos.toByteArray()
-                          } finally {
-                              bmp.recycle()
-                          }
-                          val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
-
-                          val partText = JSONObject().put(
-                              "text",
-                              "Transcribe all printed and handwritten text from this image accurately, preserving line breaks and structure (including English, Hindi, or Marathi). Output only the extracted text.",
-                          )
-                          val inlineData = JSONObject()
-                              .put("mime_type", "image/jpeg")
-                              .put("data", b64)
-                          val partImg = JSONObject().put("inline_data", inlineData)
-                          val parts = JSONArray().put(partText).put(partImg)
-                          val content = JSONObject().put("parts", parts)
-                          val payloadBytes = JSONObject().put("contents", JSONArray().put(content)).toString().toByteArray(Charsets.UTF_8)
-
-                          // 1. Try primary model (with 1 automatic retry on 503/429 high demand)
-                          val tried = LinkedHashSet<String>()
-                          var lastCode = 0
-                          var lastResp = ""
-                          var succeeded = false
-
-                          val primary = "gemini-3.8-flash"
-                          tried.add(primary)
-                          for (attempt in 1..2) {
-                              val (code, resp) = callGeminiModel(primary, apiKey, payloadBytes)
-                              lastCode = code
-                              lastResp = resp
-                              if (code in 200..299) {
-                                  succeeded = true
-                                  break
-                              }
-                              if (code == 503 || code == 429) {
-                                  try {
-                                      Thread.sleep(2500L)
-                                  } catch (_: Throwable) {
-                                  }
-                              } else {
-                                  break
-                              }
-                          }
-
-                          // 2. If still busy or unavailable, auto-discover other Flash models on this API key
-                          if (!succeeded && lastCode != 401 && lastCode != 403) {
-                              val fallbacks = discoverFallbackFlashModels(apiKey).filter { it !in tried }
-                              for (fbModel in fallbacks.take(3)) {
-                                  tried.add(fbModel)
-                                  val (code, resp) = callGeminiModel(fbModel, apiKey, payloadBytes)
-                                  lastCode = code
-                                  lastResp = resp
-                                  if (code in 200..299) {
-                                      succeeded = true
-                                      break
-                                  }
-                              }
-                          }
-
-                          if (!succeeded) {
-                              val errMsg = try {
-                                  JSONObject(lastResp).optJSONObject("error")?.optString("message").orEmpty()
-                              } catch (_: Throwable) {
-                                  ""
-                              }.ifEmpty { "HTTP $lastCode" }
-                              activity.runOnUiThread {
-                                  AlertDialog.Builder(activity)
-                                      .setTitle("AI OCR Error")
-                                      .setMessage(errMsg)
-                                      .setPositiveButton("Retry") { _, _ ->
-                                          executeGeminiOcr(activity, src, apiKey)
-                                      }
-                                      .setNeutralButton("Change API Key") { _, _ ->
-                                          promptGeminiApiKey(activity) { newKey ->
-                                              executeGeminiOcr(activity, src, newKey)
-                                          }
-                                      }
-                                      .setNegativeButton("Close", null)
-                                      .show()
-                              }
-                              return@thread
-                          }
-
-                          val root = JSONObject(lastResp)
-                          val candidates = root.optJSONArray("candidates")
-                          val firstCand = candidates?.optJSONObject(0)
-                          val respParts = firstCand?.optJSONObject("content")?.optJSONArray("parts")
-                          val extracted = buildString {
-                              if (respParts != null) {
-                                  for (i in 0 until respParts.length()) {
-                                      val t = respParts.optJSONObject(i)?.optString("text").orEmpty()
-                                      if (t.isNotEmpty()) {
-                                          if (isNotEmpty()) appendLine()
-                                          append(t)
-                                      }
-                                  }
-                              }
-                          }.trim()
-
-                          activity.runOnUiThread {
-                              if (extracted.isEmpty()) {
-                                  Toast.makeText(activity, "No text extracted", Toast.LENGTH_SHORT).show()
-                              } else {
-                                  val scroll = ScrollView(activity)
-                                  val tv = TextView(activity).apply {
-                                      text = extracted
-                                      textSize = 15f
-                                      setPadding(48, 32, 48, 32)
-                                      setTextIsSelectable(true)
-                                  }
-                                  scroll.addView(tv)
-                                  AlertDialog.Builder(activity)
-                                      .setTitle("AI OCR (Handwriting)")
-                                      .setView(scroll)
-                                      .setPositiveButton("Copy All") { _, _ ->
-                                          copyToClipboard(activity, "AI OCR Text", extracted)
-                                      }
-                                      .setNeutralButton("Change Key") { _, _ ->
-                                          promptGeminiApiKey(activity)
-                                      }
-                                      .setNegativeButton("Close", null)
-                                      .show()
-                              }
-                          }
-                      } catch (e: Throwable) {
-                          activity.runOnUiThread {
-                              Toast.makeText(activity, "AI OCR failed: ${e.message}", Toast.LENGTH_LONG).show()
-                          }
-                      }
-                  }
-              }
           }
           """
               write_file(helper, content)
@@ -3401,7 +3111,6 @@ jobs:
                   (991008, "Save as PDF", "getCurrentMedium()?.path?.let { p -> GalleryUtilityTools.exportPhotosToPdf(this, listOf(p)) }"),
                   (991009, "Compress", "getCurrentMedium()?.path?.let { p -> GalleryUtilityTools.showCompressDialog(this, p) }"),
                   (991010, "Copy Text (OCR)", "getCurrentMedium()?.path?.let { p -> GalleryUtilityTools.runOfflineOcr(this, p) }"),
-                  (991015, "AI OCR (Handwriting)", "getCurrentMedium()?.path?.let { p -> GalleryUtilityTools.runAiHandwritingOcr(this, p) }"),
                   (991011, "Scan QR Code", "getCurrentMedium()?.path?.let { p -> GalleryUtilityTools.scanQrFromImage(this, p) }"),
                   (991014, "Exact Resize", "getCurrentMedium()?.path?.let { p -> GalleryUtilityTools.showExactResizeDialog(this, p) }"),
               ]
