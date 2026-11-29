@@ -2152,6 +2152,7 @@ jobs:
                       + '    implementation("com.google.mlkit:text-recognition:16.0.1")\n'
                       + '    implementation("com.google.mlkit:barcode-scanning:17.3.0")\n'
                       + '    implementation("com.tom-roush:pdfbox-android:2.0.27.0")\n'
+                      + '    implementation("com.google.zxing:core:3.5.3")\n'
                   )
                   code = code.replace(marker, deps, 1)
                   write_file(gradle_path, code)
@@ -2160,7 +2161,7 @@ jobs:
               pg_path = pathlib.Path("app/proguard-rules.pro")
               pg = read_file(pg_path)
               if "-dontwarn com.google.mlkit.**" not in pg:
-                  pg = pg.rstrip() + "\n-dontwarn com.google.mlkit.**\n-dontwarn com.tom_roush.pdfbox.**\n-dontwarn org.bouncycastle.**\n-keep class com.tom_roush.pdfbox.** { *; }\n"
+                  pg = pg.rstrip() + "\n-dontwarn com.google.mlkit.**\n-dontwarn com.google.android.gms.**\n-dontwarn com.google.android.libraries.**\n-dontwarn com.google.firebase.**\n-keep class com.google.mlkit.** { *; }\n-keep class com.google.android.libraries.barhopper.** { *; }\n-keep class com.google.android.libraries.vision.** { *; }\n-keep class com.google.android.gms.internal.mlkit_** { *; }\n-keep class * implements com.google.firebase.components.ComponentRegistrar { *; }\n-dontwarn com.tom_roush.pdfbox.**\n-dontwarn org.bouncycastle.**\n-keep class com.tom_roush.pdfbox.** { *; }\n"
                   write_file(pg_path, pg)
                   print(f"Patched {pg_path} (added ML Kit dontwarn rule)")
 
@@ -2197,7 +2198,14 @@ jobs:
           import android.widget.ScrollView
           import android.widget.TextView
           import android.widget.Toast
+          import com.google.mlkit.common.sdkinternal.MlKitContext
           import com.google.mlkit.vision.barcode.BarcodeScanning
+          import com.google.zxing.BinaryBitmap
+          import com.google.zxing.DecodeHintType
+          import com.google.zxing.MultiFormatReader
+          import com.google.zxing.RGBLuminanceSource
+          import com.google.zxing.common.GlobalHistogramBinarizer
+          import com.google.zxing.common.HybridBinarizer
           import com.google.mlkit.vision.common.InputImage
           import com.google.mlkit.vision.text.TextRecognition
           import com.google.mlkit.vision.text.latin.TextRecognizerOptions
@@ -2569,6 +2577,64 @@ jobs:
                   Toast.makeText(activity, "Copied to clipboard", Toast.LENGTH_SHORT).show()
               }
 
+              private fun showQrResultDialog(activity: Activity, values: List<String>) {
+                  if (values.isEmpty()) {
+                      Toast.makeText(activity, "No QR code or barcode found", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  val combined = values.joinToString("\\n\\n")
+                  val first = values.first()
+                  val lower = first.lowercase(Locale.US)
+                  val isOpenable = lower.startsWith("http://") ||
+                      lower.startsWith("https://") ||
+                      lower.startsWith("upi://") ||
+                      lower.startsWith("mailto:") ||
+                      lower.startsWith("tel:")
+
+                  val builder = AlertDialog.Builder(activity)
+                      .setTitle("QR / Barcode Found")
+                      .setMessage(combined)
+                      .setPositiveButton("Copy") { _, _ ->
+                          copyToClipboard(activity, "QR Code", combined)
+                      }
+                      .setNegativeButton("Close", null)
+
+                  if (isOpenable) {
+                      builder.setNeutralButton("Open") { _, _ ->
+                          try {
+                              activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(first)))
+                          } catch (_: Throwable) {
+                              Toast.makeText(activity, "No app found to open link", Toast.LENGTH_SHORT).show()
+                          }
+                      }
+                  }
+                  builder.show()
+              }
+
+              private fun decodeQrWithZxing(bmp: Bitmap): List<String> {
+                  val w = bmp.width
+                  val h = bmp.height
+                  val pixels = IntArray(w * h)
+                  bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+                  val hints = mapOf(
+                      DecodeHintType.TRY_HARDER to true,
+                      DecodeHintType.ALSO_INVERTED to true,
+                  )
+                  val reader = MultiFormatReader()
+                  val source = RGBLuminanceSource(w, h, pixels)
+                  for (bin in listOf(HybridBinarizer(source), GlobalHistogramBinarizer(source))) {
+                      try {
+                          val res = reader.decode(BinaryBitmap(bin), hints)
+                          val text = res.text?.trim().orEmpty()
+                          if (text.isNotEmpty()) return listOf(text)
+                      } catch (_: Throwable) {
+                      } finally {
+                          reader.reset()
+                      }
+                  }
+                  return emptyList()
+              }
+
               fun runOfflineOcr(activity: Activity, sourcePath: String) {
                   val src = File(sourcePath)
                   if (!isSupportedImage(src)) {
@@ -2588,41 +2654,59 @@ jobs:
                           }
                           return@thread
                       }
-                      val image = InputImage.fromBitmap(bmp, 0)
-                      val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-                      recognizer.process(image)
-                          .addOnSuccessListener { visionText ->
-                              bmp.recycle()
-                              val extracted = visionText.text.trim()
-                              activity.runOnUiThread {
-                                  if (extracted.isEmpty()) {
-                                      Toast.makeText(activity, "No text found in this image", Toast.LENGTH_SHORT).show()
-                                  } else {
-                                      val scroll = ScrollView(activity)
-                                      val tv = TextView(activity).apply {
-                                          text = extracted
-                                          textSize = 15f
-                                          setPadding(48, 32, 48, 32)
-                                          setTextIsSelectable(true)
-                                      }
-                                      scroll.addView(tv)
-                                      AlertDialog.Builder(activity)
-                                          .setTitle("Extracted Text")
-                                          .setView(scroll)
-                                          .setPositiveButton("Copy All") { _, _ ->
-                                              copyToClipboard(activity, "OCR Text", extracted)
+                      activity.runOnUiThread {
+                          try {
+                              try {
+                                  MlKitContext.initializeIfNeeded(activity.applicationContext)
+                              } catch (_: Throwable) {
+                              }
+                              val image = InputImage.fromBitmap(bmp, 0)
+                              val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                              recognizer.process(image)
+                                  .addOnSuccessListener { visionText ->
+                                      val extracted = visionText.text.trim()
+                                      if (extracted.isEmpty()) {
+                                          Toast.makeText(activity, "No text found in this image", Toast.LENGTH_SHORT).show()
+                                      } else {
+                                          val scroll = ScrollView(activity)
+                                          val tv = TextView(activity).apply {
+                                              text = extracted
+                                              textSize = 15f
+                                              setPadding(48, 32, 48, 32)
+                                              setTextIsSelectable(true)
                                           }
-                                          .setNegativeButton("Close", null)
-                                          .show()
+                                          scroll.addView(tv)
+                                          AlertDialog.Builder(activity)
+                                              .setTitle("Extracted Text")
+                                              .setView(scroll)
+                                              .setPositiveButton("Copy All") { _, _ ->
+                                                  copyToClipboard(activity, "OCR Text", extracted)
+                                              }
+                                              .setNegativeButton("Close", null)
+                                              .show()
+                                      }
                                   }
+                                  .addOnFailureListener { e ->
+                                      Toast.makeText(activity, "OCR failed: ${e.message}", Toast.LENGTH_LONG).show()
+                                  }
+                                  .addOnCompleteListener {
+                                      try {
+                                          recognizer.close()
+                                      } catch (_: Throwable) {
+                                      }
+                                      try {
+                                          bmp.recycle()
+                                      } catch (_: Throwable) {
+                                      }
+                                  }
+                          } catch (e: Throwable) {
+                              try {
+                                  bmp.recycle()
+                              } catch (_: Throwable) {
                               }
+                              Toast.makeText(activity, "OCR error: ${e.message}", Toast.LENGTH_LONG).show()
                           }
-                          .addOnFailureListener { e ->
-                              bmp.recycle()
-                              activity.runOnUiThread {
-                                  Toast.makeText(activity, "OCR failed: ${e.message}", Toast.LENGTH_LONG).show()
-                              }
-                          }
+                      }
                   }
               }
 
@@ -2645,52 +2729,59 @@ jobs:
                           }
                           return@thread
                       }
-                      val image = InputImage.fromBitmap(bmp, 0)
-                      val scanner = BarcodeScanning.getClient()
-                      scanner.process(image)
-                          .addOnSuccessListener { barcodes ->
+
+                      // Fast pure-Java ZXing scan first (zero native dependency, works on all devices)
+                      val zxingValues = try {
+                          decodeQrWithZxing(bmp)
+                      } catch (_: Throwable) {
+                          emptyList()
+                      }
+                      if (zxingValues.isNotEmpty()) {
+                          try {
                               bmp.recycle()
-                              val values = barcodes.mapNotNull { it.rawValue?.trim() }.filter { it.isNotEmpty() }.distinct()
-                              activity.runOnUiThread {
-                                  if (values.isEmpty()) {
-                                      Toast.makeText(activity, "No QR code or barcode found", Toast.LENGTH_SHORT).show()
-                                  } else {
-                                      val combined = values.joinToString("\\n\\n")
-                                      val first = values.first()
-                                      val lower = first.lowercase(Locale.US)
-                                      val isOpenable = lower.startsWith("http://") ||
-                                          lower.startsWith("https://") ||
-                                          lower.startsWith("upi://") ||
-                                          lower.startsWith("mailto:") ||
-                                          lower.startsWith("tel:")
+                          } catch (_: Throwable) {
+                          }
+                          activity.runOnUiThread {
+                              showQrResultDialog(activity, zxingValues)
+                          }
+                          return@thread
+                      }
 
-                                      val builder = AlertDialog.Builder(activity)
-                                          .setTitle("QR / Barcode Found")
-                                          .setMessage(combined)
-                                          .setPositiveButton("Copy") { _, _ ->
-                                              copyToClipboard(activity, "QR Code", combined)
-                                          }
-                                          .setNegativeButton("Close", null)
-
-                                      if (isOpenable) {
-                                          builder.setNeutralButton("Open") { _, _ ->
-                                              try {
-                                                  activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(first)))
-                                              } catch (_: Throwable) {
-                                                  Toast.makeText(activity, "No app found to open link", Toast.LENGTH_SHORT).show()
-                                              }
-                                          }
-                                      }
-                                      builder.show()
+                      // Fallback to ML Kit Barcode Scanning for tilted/complex barcodes
+                      activity.runOnUiThread {
+                          try {
+                              try {
+                                  MlKitContext.initializeIfNeeded(activity.applicationContext)
+                              } catch (_: Throwable) {
+                              }
+                              val image = InputImage.fromBitmap(bmp, 0)
+                              val scanner = BarcodeScanning.getClient()
+                              scanner.process(image)
+                                  .addOnSuccessListener { barcodes ->
+                                      val values = barcodes.mapNotNull { it.rawValue?.trim() }.filter { it.isNotEmpty() }.distinct()
+                                      showQrResultDialog(activity, values)
                                   }
+                                  .addOnFailureListener {
+                                      showQrResultDialog(activity, emptyList())
+                                  }
+                                  .addOnCompleteListener {
+                                      try {
+                                          scanner.close()
+                                      } catch (_: Throwable) {
+                                      }
+                                      try {
+                                          bmp.recycle()
+                                      } catch (_: Throwable) {
+                                      }
+                                  }
+                          } catch (_: Throwable) {
+                              try {
+                                  bmp.recycle()
+                              } catch (_: Throwable) {
                               }
+                              showQrResultDialog(activity, emptyList())
                           }
-                          .addOnFailureListener { e ->
-                              bmp.recycle()
-                              activity.runOnUiThread {
-                                  Toast.makeText(activity, "QR scan failed: ${e.message}", Toast.LENGTH_LONG).show()
-                              }
-                          }
+                      }
                   }
               }
 
