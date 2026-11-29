@@ -3187,11 +3187,11 @@ jobs:
                   thread {
                       var conn: HttpURLConnection? = null
                       try {
-                          val bmp = decodeBoundedBitmap(src.absolutePath, 2048)
+                          val bmp = decodeBoundedBitmap(src.absolutePath, 1280)
                               ?: throw IllegalStateException("Unable to decode image")
                           val jpegBytes = try {
                               val baos = ByteArrayOutputStream()
-                              bmp.compress(Bitmap.CompressFormat.JPEG, 85, baos)
+                              bmp.compress(Bitmap.CompressFormat.JPEG, 75, baos)
                               baos.toByteArray()
                           } finally {
                               bmp.recycle()
@@ -3213,8 +3213,8 @@ jobs:
                           val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${Uri.encode(apiKey)}"
                           conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                               requestMethod = "POST"
-                              connectTimeout = 20000
-                              readTimeout = 45000
+                              connectTimeout = 30000
+                              readTimeout = 90000
                               doOutput = true
                               setRequestProperty("Content-Type", "application/json; charset=utf-8")
                           }
